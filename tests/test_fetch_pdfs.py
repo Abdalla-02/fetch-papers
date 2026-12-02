@@ -630,6 +630,81 @@ def test_verify_verdicts():
     assert F.verify_pdf(str(broken), title, doi)["verdict"] in ("unreadable", "no_text")
 
 
+def test_match_manual_pdf():
+    """A downloaded PDF is matched by a candidate's DOI (the longest one), else by a clearly best title."""
+    cands = {"10.1000/x.1": "Graphene oxide membranes for water desalination",
+             "10.1000/x.11": "Machine learning detects fraudulent clinical trials",
+             "10.2000/y.5": "Machine learning detects fraudulent clinical trial data"}
+    words = {d: F._title_words(t) for d, t in cands.items()}
+    m = lambda raw: F.match_manual_pdf(raw, cands, words)
+    assert m("Some journal https://doi.org/10.1000/X.11 Received 2020") == ("10.1000/x.11", "DOI")   # not 10.1000/x.1
+    assert m("doi: 10.1000/x.1\nGraphene oxide ...") == ("10.1000/x.1", "DOI")
+    assert m("GRAPHENE OXIDE MEMBRANES FOR WATER DESALINATION by A. Author")[0] == "10.1000/x.1"
+    assert m("Machine learning detects fraudulent clinical trials and trial data")[0] is None   # fits both -> unclear
+    assert m("A paper about something else entirely")[0] is None
+    # two candidate DOIs on the first pages (one only in the references): the title decides
+    assert m("Graphene oxide membranes for water desalination. doi 10.1000/x.1 ... [3] doi 10.2000/y.5")[0] == "10.1000/x.1"
+    # like Hindawi: the notice's own DOI first, glued to the next word, then the article's DOI further down
+    assert m("https://doi.org/10.1155/2023/9858765\nRETRACTED\nResearch Article ... https://doi.org/10.2000/y.5\nAbstract") \
+        == ("10.2000/y.5", "DOI")
+    # a generic title ("Analysis of a System") must not match any PDF just because its one word appears
+    cands["10.3000/z"], words["10.3000/z"] = "Analysis of a System", F._title_words("Analysis of a System")
+    assert m("A system for graphene membranes")[0] is None
+
+
+def test_import_manual():
+    """import-manual: full texts into the collection (status done, source manual), the rest into _check; never deletes."""
+    import importlib.util
+    if importlib.util.find_spec("pypdf") is None:
+        print("  (skipped: pypdf not installed)")
+        return
+    out, inbox = TMP / "manual_out", TMP / "manual_inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    dois = ["10.1000/by-doi", "10.1000/by-title", "10.1000/notice", "10.1000/already-done", "10.1000/had-notice"]
+    con = make_db("manual", dois)
+    titles = {"10.1000/by-doi": "Regulation of Wnt beta-catenin pathway in colon cancer cells",
+              "10.1000/by-title": "Graphene oxide membranes for water desalination at scale",
+              "10.1000/notice": "Fraudulent peer review in oncology journals revisited",
+              "10.1000/already-done": "Plasma proteomics of long covid patients",
+              "10.1000/had-notice": "Soil microbiome responses to drought in temperate forests"}
+    for d, t in titles.items():
+        con.execute("UPDATE papers SET title=?, status=? WHERE doi=?",
+                    (t, "done" if d == "10.1000/already-done" else "incomplete" if d == "10.1000/had-notice" else "failed", d))
+    con.commit()
+    filler = ["Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor."] * 12
+    article = lambda head: _pdf([head + filler, filler, filler])
+    (inbox / "article.pdf").write_bytes(article(["Some Journal 2020", "https://doi.org/10.1000/by-doi"]))
+    (inbox / "article (1).pdf").write_bytes(article(["Some Journal 2020", "doi:10.1000/by-doi"]))           # same again
+    (inbox / "1-s2.0-S000.pdf").write_bytes(article([titles["10.1000/by-title"], "A. Author, B. Author"]))
+    (inbox / "notice.pdf").write_bytes(_pdf([[f"Retraction: {titles['10.1000/notice']}", "doi 10.1000/notice",
+                                              "This article has been retracted by the editor."] + filler]))
+    (inbox / "done.pdf").write_bytes(article([titles["10.1000/already-done"], "doi 10.1000/already-done"]))   # not a candidate
+    (inbox / "soil.pdf").write_bytes(article([titles["10.1000/had-notice"], "doi 10.1000/had-notice"]))
+    (inbox / "half.pdf.crdownload").write_bytes(b"%PDF-1.4 unfinished")
+    args = types.SimpleNamespace(db=str(TMP / "manual.sqlite"), inbox=str(inbox), out=str(out), dry_run=True,
+                                 skip_folder_check=True)
+    F.cmd_import_manual(args)
+    assert len(list(inbox.glob("*.pdf"))) == 6 and not (inbox / F.CHECK_DIR).exists()   # dry run: nothing moved
+    args.dry_run = False
+    F.cmd_import_manual(args)
+    st = dict(con.execute("SELECT doi, status || '/' || COALESCE(source, '') FROM papers"))
+    assert st["10.1000/by-doi"] == st["10.1000/by-title"] == st["10.1000/had-notice"] == "done/manual", st
+    assert st["10.1000/notice"] == "failed/" and st["10.1000/already-done"] == "done/", st
+    for d in ("10.1000/by-doi", "10.1000/by-title", "10.1000/had-notice"):
+        fn = con.execute("SELECT filename FROM papers WHERE doi=?", (d,)).fetchone()[0]
+        assert (out / f"{fn}.pdf").exists(), fn
+    chk = inbox / F.CHECK_DIR
+    assert len(list((chk / "duplicate").glob("*.pdf"))) == 1
+    assert [p.name for p in (chk / "notice").glob("*.pdf")] == ["000003 - notice.pdf"]
+    assert [p.name for p in (chk / "no_match").glob("*.pdf")] == ["done.pdf"]
+    assert (inbox / "half.pdf.crdownload").exists() and not list(inbox.glob("*.pdf"))   # unfinished download left alone
+    log = (inbox / F.IMPORT_LOG).read_text(encoding="utf-8-sig").splitlines()
+    assert len(log) == 1 + 6 and log[0].startswith("time,file,result")
+    assert con.execute("SELECT note FROM checks WHERE doi='10.1000/by-doi'").fetchone()[0].startswith("manual download")
+    F.cmd_import_manual(args)   # a second run with an empty inbox changes nothing
+    assert len((inbox / F.IMPORT_LOG).read_text(encoding="utf-8-sig").splitlines()) == 7
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
