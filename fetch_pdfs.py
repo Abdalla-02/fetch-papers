@@ -26,6 +26,7 @@ Usage:
   python fetch_pdfs.py mark-removed --out /data/retracted_pdfs [--dry-run]   (Elsevier: text removed -> article not found)
   python fetch_pdfs.py index   --out /data/retracted_pdfs        (writes index.csv)
   python fetch_pdfs.py rename  --out /data/retracted_pdfs [--dry-run]
+  python fetch_pdfs.py import-manual --inbox downloads --out /data/retracted_pdfs [--dry-run]   (PDFs saved by hand)
 
 PDFs are saved as '<ID block>/<RW ID> - <title>.pdf' (title cut to 150 characters),
 e.g. '001001-002000/001454 - Circulatory Responses ....pdf'. Elsevier full texts end in '.xml'.
@@ -1289,6 +1290,156 @@ def cmd_mark_removed(args):
     write_index(con, out)
 
 
+# ----------------------------------------------------------------------------- PDFs downloaded by hand
+# 'import-manual' files PDFs that a person downloaded in the browser (any file name) into the collection.
+MANUAL_SOURCE = "manual"
+# papers a manually downloaded PDF can belong to: everything without a full text, incl. the ones with only a notice
+MANUAL_CANDIDATES = ("failed", "no_access", "incomplete", "pending")
+TITLE_MATCH_MIN = 0.8      # share of the title's words that must be on the first pages
+TITLE_MATCH_GAP = 0.15     # ... and this much more than for the second-best paper, else it is unclear
+TITLE_MIN_WORDS = 4        # a title with fewer distinctive words is too generic to match a PDF without its DOI
+IMPORT_LOG = "import_log.csv"
+CHECK_DIR = "_check"       # inside the inbox: files that need a look by hand
+
+
+def _title_words(title: str) -> set:
+    return {w for w in _norm(title).split() if len(w) >= 4 and w not in STOPWORDS} or set(_norm(title).split())
+
+
+def match_manual_pdf(raw: str, candidates: dict, words: dict) -> tuple[str | None, str]:
+    """Which paper is this PDF? raw = text of its first pages; candidates = {doi: title} of the papers still
+    without a full text; words = {doi: title words}. Returns (doi, how) or (None, reason).
+    1. A candidate's DOI on the first pages (the longest one, so 10.1/x.11 wins over 10.1/x.1).
+    2. Otherwise the title: TITLE_MATCH_MIN of its words found, and clearly better than any other paper."""
+    # without spaces a DOI broken over two lines is whole again; but then nothing marks where it ends, so every
+    # place where a DOI starts is checked against the candidates (e.g. a notice's own DOI comes before the article's)
+    compact = re.sub(r"\s+", "", raw.lower())
+    found = set()
+    for m in re.finditer(r"10\.\d{4,9}/", compact):
+        s = compact[m.start():m.start() + 200]
+        for k in range(len(s), m.end() - m.start(), -1):   # longest candidate DOI that starts here
+            if s[:k] in candidates:
+                found.add(s[:k])
+                break
+    if len(found) == 1:
+        return found.pop(), "DOI"
+    have = set(_norm(raw).split())
+    # several DOIs (e.g. in the references): the title decides between them. Without a DOI, only titles with
+    # enough distinctive words can decide ("Analysis of a System" would fit almost any PDF).
+    pool = found or [d for d in candidates if len(words[d]) >= TITLE_MIN_WORDS]
+    scores = sorted(((sum(w in have for w in words[d]) / max(1, len(words[d])), d) for d in pool), reverse=True)
+    if not scores or scores[0][0] < TITLE_MATCH_MIN:
+        return None, "no DOI or title of a missing paper found on the first pages"
+    if len(scores) > 1 and scores[1][0] > scores[0][0] - TITLE_MATCH_GAP:
+        return None, f"unclear: fits {scores[0][1]} and {scores[1][1]} about equally"
+    return scores[0][1], f"title ({scores[0][0]:.2f})"
+
+
+def cmd_import_manual(args):
+    """File PDFs downloaded by hand (into one inbox folder, any file name) into the collection: find each PDF's
+    paper by DOI or title, check it like 'verify', move a full text to '<ID block>/<RW ID> - <title>.pdf' and set the
+    paper to 'done' (source 'manual'). Notices, unclear files and duplicates go to <inbox>/_check; every file is
+    listed in <inbox>/import_log.csv. Never deletes anything; --dry-run only prints the plan."""
+    import importlib.util
+    import logging
+    import shutil
+    if importlib.util.find_spec("pypdf") is None:
+        sys.exit("import-manual needs pypdf:  pip install pypdf cryptography")
+    from pypdf import PdfReader
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    con = open_db(args.db)
+    out, inbox = Path(args.out), Path(args.inbox)
+    if not inbox.is_dir():
+        sys.exit(f"inbox folder not found: {inbox}")
+    check_pdf_folder(con, out, args)
+    rows = con.execute(f"SELECT doi, record_ids, title, filename, status FROM papers "
+                       f"WHERE status IN ({','.join('?' * len(MANUAL_CANDIDATES))})", MANUAL_CANDIDATES).fetchall()
+    info = {doi: (ids, title or "", fn, st) for doi, ids, title, fn, st in rows}
+    candidates = {doi: v[1] for doi, v in info.items()}
+    words = {doi: _title_words(t) for doi, t in candidates.items()}
+    files = sorted(p for p in inbox.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+    others = [p.name for p in inbox.iterdir() if p.is_file() and p.suffix.lower() != ".pdf" and p.name != IMPORT_LOG]
+    print(f"{len(files)} PDFs in {inbox}; {len(candidates)} papers without a full text to match against")
+    plan, taken = [], {}
+    for p in files:
+        try:
+            reader = PdfReader(str(p))
+            raw = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(VERIFY_PAGES, len(reader.pages))))
+        except Exception as e:
+            plan.append((p, None, "unreadable", f"{type(e).__name__}: {e}"[:150], None))
+            continue
+        doi, how = match_manual_pdf(raw, candidates, words)
+        if not doi:
+            plan.append((p, None, "no_match", how, None))
+            continue
+        ids, title, fn, st = info[doi]
+        if doi in taken:
+            plan.append((p, doi, "duplicate", f"same paper as {taken[doi].name}", None))
+            continue
+        r = verify_pdf(str(p), title, doi)
+        if r["verdict"] in ("notice", "mismatch", "unreadable", "no_text"):
+            plan.append((p, doi, r["verdict"], f"matched by {how}; {r['note']}", None))
+            continue
+        dst = out / f"{fn}.pdf"
+        if dst.exists():
+            plan.append((p, doi, "target_exists", f"matched by {how}; {dst.name} already exists", None))
+            continue
+        taken[doi] = p
+        plan.append((p, doi, "import", f"matched by {how}; check: {r['verdict']}"
+                     + (f" ({r['note']})" if r["note"] else ""), (dst, r)))
+    counts = defaultdict(int)
+    for _, _, result, _, _ in plan:
+        counts[result] += 1
+    print("result: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda x: -x[1])) or "nothing to do"))
+    for p, doi, result, note, _ in plan[:15]:
+        print(f"  {result:<13} {p.name[:50]:<50} {first_id(info[doi][0]) if doi else '':<7} {note[:70]}")
+    if others:
+        print(f"left alone (not PDFs, e.g. unfinished downloads): {len(others)}, e.g. {others[0]}")
+    if args.dry_run:
+        print("dry run - nothing changed")
+        return
+    if not plan:
+        return
+    check = inbox / CHECK_DIR
+    now, moved, log = time.time(), 0, []
+    for p, doi, result, note, target in plan:
+        rid = first_id(info[doi][0]) if doi else ""
+        try:
+            if result == "import":
+                dst, r = target
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(p), str(dst))
+                with con:   # one paper at a time: file and database stay consistent even if a later move fails
+                    con.execute("UPDATE papers SET status='done', source=?, pdf_url=NULL, error=NULL, "
+                                "attempts=attempts+1, updated=? WHERE doi=?", (MANUAL_SOURCE, now, doi))
+                    con.execute("INSERT OR REPLACE INTO checks VALUES (?,?,?,?,?)",
+                                (doi, r["verdict"], f"manual download: {r['note']}".rstrip(": "), r["pages"], now))
+                moved += 1
+                where = str(dst.relative_to(out))
+            else:
+                sub = check / result
+                sub.mkdir(parents=True, exist_ok=True)
+                dst = sub / (f"{rid} - {p.name}" if rid else p.name)
+                n = 2
+                while dst.exists():
+                    dst = sub / f"{dst.stem} ({n}){dst.suffix}"
+                    n += 1
+                shutil.move(str(p), str(dst))
+                where = str(dst.relative_to(inbox))
+        except OSError as e:
+            result, where, note = "error", "", f"{type(e).__name__}: {e}"[:150]
+        log.append([time.strftime("%Y-%m-%d %H:%M"), p.name, result, rid, doi or "", where, note])
+    new = not (inbox / IMPORT_LOG).exists()
+    with open(inbox / IMPORT_LOG, "a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time", "file", "result", "rw_id", "doi", "moved_to", "note"])
+        w.writerows(log)
+    print(f"imported {moved} full texts (status 'done', source '{MANUAL_SOURCE}'); "
+          f"{len(log) - moved} files moved to {check} for a look by hand; log: {inbox / IMPORT_LOG}")
+    write_index(con, out)
+
+
 def load_env(path: str | None) -> list[str]:
     """Read KEY=VALUE lines from a .env file into os.environ (existing variables win).
     Returns the names that were set - the values are never printed."""
@@ -1452,6 +1603,13 @@ def make_parser() -> argparse.ArgumentParser:
     d.add_argument("--out", required=True, help="the PDF folder")
     d.add_argument("--dry-run", action="store_true", help="only show what would change")
     d.set_defaults(func=cmd_mark_removed)
+
+    j = sub.add_parser("import-manual", help="file PDFs downloaded by hand (one inbox folder, any file name) into the "
+                                             "collection, matched by DOI or title (needs pypdf; never deletes)")
+    j.add_argument("--inbox", required=True, help="folder with the downloaded PDFs")
+    j.add_argument("--out", required=True, help="the PDF folder (collection)")
+    j.add_argument("--dry-run", action="store_true", help="only show what would happen")
+    j.set_defaults(func=cmd_import_manual)
 
     n = sub.add_parser("rename", help="rename/move existing PDFs to the current naming scheme (never deletes)")
     n.add_argument("--out", required=True, help="the PDF folder")
