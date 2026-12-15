@@ -6,7 +6,8 @@ Sources (tried in this order, each one optional):
   1. unpaywall  - free open-access PDF links            (needs: your e-mail)
   2. openalex   - second open-access index              (needs: your e-mail)
   3. elsevier   - Elsevier TDM API, 10.1016/* only      (needs: ELSEVIER_API_KEY [+ ELSEVIER_INSTTOKEN])
-                  full text is saved as XML: the API sends the PDF only as its first page
+                  saved as the PDF if the API sends the complete PDF, else as the full-text XML
+                  (for many articles the API sends only the PDF's first page; --elsevier-as xml: XML only)
   4. wiley      - Wiley TDM API, 10.1002/*, 10.1111/* and Hindawi 10.1155/* (needs: WILEY_TDM_TOKEN)
                   Cochrane reviews (10.1002/14651858.*) are skipped: the API refuses them
   5. crossref   - publisher full-text links registered in Crossref for text mining
@@ -29,7 +30,7 @@ Usage:
   python fetch_pdfs.py import-manual --inbox downloads --out /data/retracted_pdfs [--dry-run]   (PDFs saved by hand)
 
 PDFs are saved as '<ID block>/<RW ID> - <title>.pdf' (title cut to 150 characters),
-e.g. '001001-002000/001454 - Circulatory Responses ....pdf'. Elsevier full texts end in '.xml'.
+e.g. '001001-002000/001454 - Circulatory Responses ....pdf'. Elsevier full texts saved as XML end in '.xml'.
 
 Requires: Python 3.9+, `pip install httpx` (and `pip install pypdf cryptography` for 'verify')
 """
@@ -38,6 +39,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import importlib.util
 import os
 import random
 import re
@@ -64,8 +66,14 @@ WILEY_PREFIXES = "10.1002,10.1111,10.1155"   # default DOI prefixes for the Wile
 # never sent to the Wiley TDM API: Cochrane Library reviews are licensed separately and refused (403);
 # a run of them in a row would otherwise get the whole API skipped (BLOCK_AFTER)
 WILEY_SKIP = ("10.1002/14651858.",)
-# sources whose full text is saved as XML instead of PDF (Elsevier sends the PDF only as its first page)
+# sources whose full text is saved as XML instead of PDF (Elsevier often sends the PDF only as its first page)
 XML_SOURCES = ("elsevier",)
+# Source of an Elsevier paper saved as the complete PDF instead of the XML (--elsevier-as pdf, the default).
+# After a full-text XML the PDF is requested too; it replaces the XML only if it is complete: at least as many
+# pages as the article's page range in the XML (prism:startingPage / prism:endingPage), or more than one page
+# if the XML has no range. Otherwise it is only the first page (Dec 2026 test, with the institutional token:
+# 2 of 4 articles complete) and the XML is kept.
+ELSEVIER_PDF_SOURCE = "elsevier_pdf"
 # an Elsevier XML without one of these has only the abstract (no entitlement for the full text)
 ELSEVIER_FULLTEXT_MARKERS = (b"<ce:sections", b"<xocs:rawtext", b"<ce:para")
 # an XML full text this short that starts like a notice is only the retraction notice, not the article
@@ -211,6 +219,27 @@ def xml_title(data: bytes) -> str:
     """Title (dc:title) of an Elsevier full-text XML, '' if there is none."""
     m = re.search(r"<dc:title[^>]*>(.*?)</dc:title>", data.decode("utf-8", "replace"), re.S)
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
+
+
+def xml_page_count(data: bytes) -> int | None:
+    """Number of pages of the article from an Elsevier XML's page range, None if there is no numeric range
+    (e.g. only an article number)."""
+    first = re.search(rb"<prism:startingPage>\s*(\d+)\s*<", data)
+    last = re.search(rb"<prism:endingPage>\s*(\d+)\s*<", data)
+    if not (first and last) or int(last.group(1)) < int(first.group(1)):
+        return None
+    return int(last.group(1)) - int(first.group(1)) + 1
+
+
+def pdf_page_count(path: Path) -> int | None:
+    """Pages of a PDF, None if it can't be read."""
+    import logging
+    from pypdf import PdfReader
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    try:
+        return len(PdfReader(str(path)).pages)
+    except Exception:
+        return None
 
 
 def file_ext(source: str | None) -> str:
@@ -375,6 +404,11 @@ class Fetcher:
         self.els_key = os.environ.get("ELSEVIER_API_KEY")
         self.els_inst = os.environ.get("ELSEVIER_INSTTOKEN")
         self.wiley_tok = os.environ.get("WILEY_TDM_TOKEN")
+        # Elsevier: also ask for the PDF and keep it instead of the XML if it is complete (ELSEVIER_PDF_SOURCE)
+        self.elsevier_pdf = getattr(args, "elsevier_as", "xml") == "pdf"
+        if self.elsevier_pdf and importlib.util.find_spec("pypdf") is None:
+            print("  ! pypdf is not installed: Elsevier full texts are saved as XML only (pip install pypdf)")
+            self.elsevier_pdf = False
         # DOI prefixes sent to the Wiley TDM API (Hindawi 10.1155 confirmed to work, Oct 2026)
         self.wiley_prefixes = tuple(p.strip().rstrip("/") + "/" for p in
                                     getattr(args, "wiley_prefixes", WILEY_PREFIXES).split(",") if p.strip())
@@ -490,7 +524,8 @@ class Fetcher:
                                 seen.add(u)
                                 yield "openalex", u, None
                 elif src == "elsevier" and self.els_key and doi.startswith("10.1016/"):
-                    # full text as XML: as a PDF the API only sends the first page
+                    # full text as XML first (it tells notices apart and gives the page range); the PDF is
+                    # asked for afterwards and kept only if it is complete (see elsevier_full_pdf)
                     yield "elsevier", f"{ELSEVIER}/content/article/doi/{doi}?view=FULL", self.tdm_headers(src)
                 elif src == "wiley" and self.wiley_handles(doi):
                     yield "wiley", f"{WILEY}/onlinelibrary/tdm/v1/articles/{q}", self.tdm_headers(src)
@@ -578,11 +613,36 @@ class Fetcher:
     def earlier_success(self, host):
         """(url, headers) of a paper this API delivered in an earlier run. A restarted run retries the old
         failures (mostly 403: no licence) first, so its first BLOCK_AFTER papers may all be refused."""
-        for src in TDM_SOURCES:
+        for src in TDM_SOURCES + (ELSEVIER_PDF_SOURCE,):
             for (url,) in self.con.execute("SELECT pdf_url FROM papers WHERE status='done' AND source=? "
                                            "ORDER BY updated DESC LIMIT 20", (src,)):
                 if url and urlparse(url).hostname == host:
-                    return url, self.tdm_headers(src)
+                    return url, self.tdm_headers("elsevier" if src == ELSEVIER_PDF_SOURCE else src)
+        return None
+
+    async def elsevier_full_pdf(self, client, doi, filename, xml_path: Path) -> str | None:
+        """An Elsevier full-text XML was just saved: ask the API for the PDF as well. If the PDF is complete
+        (see ELSEVIER_PDF_SOURCE), it replaces the XML and its URL is returned; otherwise it is only the first
+        page and is not kept, the XML stays, and None is returned."""
+        url = f"{ELSEVIER}/content/article/doi/{doi}"
+        pdf_path = self.out / f"{filename}.pdf"
+        try:
+            err = await self.download(client, url, {**self.tdm_headers("elsevier"), "Accept": "application/pdf"},
+                                      pdf_path)
+        except StopRun:
+            raise
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+        if err:
+            self.stats["elsevier_pdf_error"] += 1
+            return None
+        expected = xml_page_count(xml_path.read_bytes())
+        pages = pdf_page_count(pdf_path)
+        if pages and (pages >= expected if expected else pages > 1):
+            xml_path.unlink()            # downloaded a moment ago in this run; the complete PDF replaces it
+            return url
+        pdf_path.unlink()                # only the first page: not kept
+        self.stats["elsevier_pdf_first_page_only"] += 1
         return None
 
     async def access_still_works(self, client, host) -> bool:
@@ -637,6 +697,10 @@ class Fetcher:
                     os.replace(target, self.out / f"{marked_name(filename, verdict)}{file_ext(src)}")
                     notice = (src, url, verdict)
             if err is None:
+                if src == "elsevier" and self.elsevier_pdf:
+                    pdf_url = await self.elsevier_full_pdf(client, doi, filename, target)
+                    if pdf_url:
+                        src, url = ELSEVIER_PDF_SOURCE, pdf_url
                 self.save(doi, "done", src, url, None)
                 self.stats[f"done_{src}"] += 1
                 return
@@ -754,6 +818,9 @@ class Fetcher:
                 print(f"  ! source '{src}' is skipped: its key is missing (put it in .env)")
             if src == "wiley" and self.wiley_tok:
                 print(f"  Wiley TDM API is used for DOI prefixes: {', '.join(p.rstrip('/') for p in self.wiley_prefixes)}")
+            if src == "elsevier" and self.els_key:
+                print("  Elsevier: " + ("complete PDF if the API sends it, else the full-text XML"
+                                        if self.elsevier_pdf else "full-text XML only"))
         done = 0
 
         limits = httpx.Limits(max_connections=self.a.concurrency * 2, max_keepalive_connections=self.a.concurrency)
@@ -1566,6 +1633,9 @@ def make_parser() -> argparse.ArgumentParser:
     r.add_argument("--wiley-prefixes", default=WILEY_PREFIXES,
                    help=f"DOI prefixes sent to the Wiley TDM API (default: {WILEY_PREFIXES}; "
                         f"never: {', '.join(WILEY_SKIP)} Cochrane)")
+    r.add_argument("--elsevier-as", choices=["pdf", "xml"], default="pdf",
+                   help="pdf (default): keep the complete PDF if the Elsevier API sends it, else the full-text XML; "
+                        "xml: full-text XML only (one request per paper instead of two)")
     r.add_argument("--progress-every", type=int, default=50)
     r.add_argument("-v", "--verbose", action="store_true")
     r.set_defaults(func=cmd_run)
