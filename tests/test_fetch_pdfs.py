@@ -31,6 +31,9 @@ PDF_BYTES = b"%PDF-1.4\n" + b"x" * 5000
 _ELS = b'<?xml version="1.0"?><full-text-retrieval-response><coredata>' + b"x" * 2000 + b"</coredata>%s"
 ELS_FULL_TEXT = _ELS % (b"<originalText><ce:sections><ce:para>Body " + b"word " * 500 +
                         b"</ce:para></ce:sections></originalText></full-text-retrieval-response>")
+ELS_PAGES = ELS_FULL_TEXT.replace(b"<coredata>", b"<coredata><prism:startingPage>10</prism:startingPage>"
+                                                  b"<prism:endingPage>12</prism:endingPage>")
+ELS_PDF_REQUESTS = []                 # paths the fake Elsevier was asked for as a PDF
 ELS_ABSTRACT_ONLY = _ELS % b"</full-text-retrieval-response>"
 ELS_NOTICE = _ELS % (b"<originalText><ce:sections><ce:para>This article has been retracted: please see Elsevier Policy "
                      b"on Article Withdrawal. The editor no longer has confidence in the data.</ce:para></ce:sections>"
@@ -82,8 +85,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             key = self.headers.get("X-ELS-APIKey")
             if key == "good" and ("noacc" in path or ELS_SERVED["n"] >= ELS_SERVED["max"]):
                 return self.send(403, b"<service-error>AUTHENTICATION_ERROR</service-error>")   # no licence
+            if key == "good" and "application/pdf" in self.headers.get("Accept", ""):
+                ELS_PDF_REQUESTS.append(path)   # like the real API: complete PDF, or ('fp' in the DOI) the first page only
+                pages = 1 if "fp" in path else 3
+                body = _pdf([[f"Page {n}"] + ["Lorem ipsum dolor sit amet, consectetur adipiscing elit."] * 20
+                             for n in range(pages)])
+                return self.send(200, body, [("Content-Type", "application/pdf")])
             if key == "good":
                 ELS_SERVED["n"] += 1
+                if "pg" in path:                # XML with a page range of 3 pages
+                    return self.send(200, ELS_PAGES, [("Content-Type", "text/xml")])
                 body = (ELS_ABSTRACT_ONLY if "abs" in path else ELS_NOTICE if "ntc" in path
                         else ELS_SHORT if "shrt" in path else ELS_FULL_TEXT)
                 return self.send(200, body, [("Content-Type", "text/xml")])
@@ -277,6 +288,51 @@ def test_wiley_prefixes_and_elsevier_xml():
         run_fetcher(con, "tdm_no_hindawi", sources="elsevier,wiley", wiley_prefixes="10.1002,10.1111")
         st = dict(con.execute("SELECT doi, status FROM papers"))
         assert st["10.1155/hin-1"] == "pending", st
+
+
+def test_elsevier_complete_pdf_replaces_xml():
+    """--elsevier-as pdf: the PDF is kept instead of the XML only if it is complete (page range from the XML,
+    or more than one page without a range); a first-page-only PDF is not kept; a notice gets no PDF request."""
+    import importlib.util
+    if importlib.util.find_spec("pypdf") is None:
+        print("  (skipped: pypdf not installed)")
+        return
+    assert F.xml_page_count(ELS_PAGES) == 3 and F.xml_page_count(ELS_FULL_TEXT) is None
+    assert F.xml_page_count(b"<prism:startingPage>e12</prism:startingPage><prism:endingPage>e19<") is None
+    dois = ["10.1016/pg-1", "10.1016/pgfp-2", "10.1016/els-3", "10.1016/fp-4", "10.1016/ntc-5"]
+    expected = {"10.1016/pg-1": ("done", "elsevier_pdf", ".pdf"),       # 3 pages of 3
+                "10.1016/pgfp-2": ("done", "elsevier", ".xml"),         # 1 page of 3: first page only
+                "10.1016/els-3": ("done", "elsevier_pdf", ".pdf"),      # no range, 3 pages
+                "10.1016/fp-4": ("done", "elsevier", ".xml"),           # no range, 1 page
+                "10.1016/ntc-5": ("incomplete", "elsevier", None)}      # notice: no PDF asked for
+    with env(ELSEVIER_API_KEY="good"):
+        ELS_PDF_REQUESTS.clear()
+        con = make_db("els_pdf", dois)
+        fetcher, _ = run_fetcher(con, "els_pdf", sources="elsevier", elsevier_as="pdf")
+        assert fetcher.stats["elsevier_pdf_first_page_only"] == 2 and not fetcher.stats["elsevier_pdf_error"], fetcher.stats
+        out = TMP / "els_pdf"
+        for doi, (status, source, ext) in expected.items():
+            st, src, fn, url = con.execute("SELECT status, source, filename, pdf_url FROM papers WHERE doi=?",
+                                           (doi,)).fetchone()
+            assert (st, src) == (status, source), (doi, st, src)
+            if ext:
+                other = ".xml" if ext == ".pdf" else ".pdf"
+                assert (out / f"{fn}{ext}").exists() and not (out / f"{fn}{other}").exists(), doi
+                assert ("view=FULL" in url) == (ext == ".xml"), (doi, url)
+        assert sorted(p.split("/")[-1] for p in ELS_PDF_REQUESTS) == ["els-3", "fp-4", "pg-1", "pgfp-2"], ELS_PDF_REQUESTS
+        assert not list(out.rglob("*.part")), "unfinished download left behind"
+        F.write_index(con, out)
+        index = (out / "index.csv").read_text(encoding="utf-8-sig")
+        assert "000001 - Title 1.pdf" in index and "000002 - Title 2.xml" in index, index
+        # a second run: the files are on disk, nothing is asked again
+        ELS_PDF_REQUESTS.clear()
+        run_fetcher(con, "els_pdf", sources="elsevier", elsevier_as="pdf", retry_failed=True)
+        assert not ELS_PDF_REQUESTS
+        # --elsevier-as xml (and the default in code without the option): XML only, no PDF requests
+        con = make_db("els_xml_only", dois[:3])
+        run_fetcher(con, "els_xml_only", sources="elsevier", elsevier_as="xml")
+        assert not ELS_PDF_REQUESTS
+        assert {s for (s,) in con.execute("SELECT source FROM papers")} == {"elsevier"}
 
 
 def test_tdm_api_not_skipped_for_articles_without_licence():
