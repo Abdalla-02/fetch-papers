@@ -761,6 +761,101 @@ def test_import_manual():
     assert len((inbox / F.IMPORT_LOG).read_text(encoding="utf-8-sig").splitlines()) == 7
 
 
+def test_import_manual_pdf_replaces_xml():
+    """A paper whose full text is only an Elsevier XML takes a hand-downloaded PDF: the PDF becomes the full text
+    (done / manual) and the XML is moved to _xml/, never deleted. Works in the one-folder layout too."""
+    import importlib.util
+    if importlib.util.find_spec("pypdf") is None:
+        print("  (skipped: pypdf not installed)")
+        return
+    out, inbox = TMP / "xml_out", TMP / "xml_inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    con = F.open_db(str(TMP / "xml.sqlite"))
+    titles = {"10.1016/xml-1": "Hepatic blood flow during desflurane anaesthesia in adults",
+              "10.1016/pdf-2": "Lipase substrate selectivity in Malassezia globosa strains",
+              "10.1016/notice-3": "Toll-like receptor signalling in mesangial cells revisited"}
+    for i, (d, t) in enumerate(titles.items(), 1):
+        con.execute("INSERT INTO papers(doi, record_ids, title, filename, status, source) VALUES (?,?,?,?,?,?)",
+                    (d, str(i), t, F.make_filename(str(i), t, 0), "done" if i < 3 else "incomplete",
+                     ["elsevier", "elsevier_pdf", "elsevier"][i - 1]))
+    con.commit()
+    fns = dict(con.execute("SELECT doi, filename FROM papers"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{fns['10.1016/xml-1']}.xml").write_bytes(ELS_FULL_TEXT)
+    (out / f"{fns['10.1016/pdf-2']}.pdf").write_bytes(PDF_BYTES)          # already a PDF: not a candidate
+    filler = ["Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor."] * 12
+    article = lambda head: _pdf([head + filler, filler, filler])
+    (inbox / "a.pdf").write_bytes(article([titles["10.1016/xml-1"], "https://doi.org/10.1016/xml-1"]))
+    (inbox / "b.pdf").write_bytes(article([titles["10.1016/pdf-2"], "https://doi.org/10.1016/pdf-2"]))
+    args = types.SimpleNamespace(db=str(TMP / "xml.sqlite"), inbox=str(inbox), out=str(out), dry_run=True,
+                                 skip_folder_check=True)
+    F.cmd_import_manual(args)                                              # dry run: nothing moves
+    assert (out / f"{fns['10.1016/xml-1']}.xml").exists() and len(list(inbox.glob("*.pdf"))) == 2
+    args.dry_run = False
+    F.cmd_import_manual(args)
+    st = dict(con.execute("SELECT doi, status || '/' || source FROM papers"))
+    assert st == {"10.1016/xml-1": "done/manual", "10.1016/pdf-2": "done/elsevier_pdf",
+                  "10.1016/notice-3": "incomplete/elsevier"}, st
+    fn = fns["10.1016/xml-1"]
+    assert fn == "000001 - " + titles["10.1016/xml-1"] and (out / f"{fn}.pdf").exists()
+    assert not (out / f"{fn}.xml").exists() and (out / F.XML_KEPT_DIR / f"{fn}.xml").read_bytes() == ELS_FULL_TEXT
+    assert [p.name for p in (inbox / F.CHECK_DIR / "no_match").glob("*.pdf")] == ["b.pdf"]   # had a PDF already
+    log = (inbox / F.IMPORT_LOG).read_text(encoding="utf-8-sig")
+    assert "XML moved to _xml" in log
+    index = (out / "index.csv").read_text(encoding="utf-8-sig")
+    assert f"{fn}.pdf" in index and f"{fn}.xml" not in index
+
+
+def test_one_folder_layout():
+    """--folder-size 0: 'rename' moves everything out of the ID-block subfolders into one folder, keeps the IDs,
+    removes the emptied subfolders, and the database remembers it, so later commands keep the layout."""
+    assert F.subfolder("001454", 0) == "" and F.make_filename("1454", "T", 0) == "001454 - T"
+    assert F.make_filename("1454", "T", 500) == "001001-001500/001454 - T"
+    out = TMP / "flat"
+    con = make_db("flat", ["10.9999/good-1", "10.9999/good-2", "10.1016/f-3"])
+    con.execute("UPDATE papers SET record_ids='2500', filename=? WHERE doi='10.9999/good-2'", (F.make_filename("2500", "Title 2"),))
+    fns = dict(con.execute("SELECT doi, filename FROM papers"))
+    for doi, fn in fns.items():
+        (out / fn).parent.mkdir(parents=True, exist_ok=True)
+    (out / f"{fns['10.9999/good-1']}.pdf").write_bytes(PDF_BYTES)
+    (out / f"{fns['10.9999/good-2']}.pdf").write_bytes(PDF_BYTES)
+    (out / f"{F.marked_name(fns['10.1016/f-3'], 'short_text')}.xml").write_bytes(ELS_FULL_TEXT)   # a marked XML
+    con.execute("UPDATE papers SET status='done' WHERE doi!='10.1016/f-3'")
+    con.execute("UPDATE papers SET status='incomplete', source='elsevier' WHERE doi='10.1016/f-3'")
+    con.execute("INSERT INTO checks VALUES ('10.1016/f-3','short_text','',0,0)")
+    con.commit()
+    (out / "002001-003000" / "keep.txt").write_text("not ours")                 # a folder with other files stays
+    args = types.SimpleNamespace(db=str(TMP / "flat.sqlite"), out=str(out), dry_run=True, skip_folder_check=False,
+                                 folder_size=0)
+    F.cmd_rename(args)                                                          # dry run: nothing moves or is stored
+    assert (out / f"{fns['10.9999/good-1']}.pdf").exists() and F.folder_size(con) == F.FOLDER_SIZE
+    args.dry_run = False
+    F.cmd_rename(args)
+    assert sorted(p.name for p in out.iterdir() if p.is_file()) == [
+        "000001 - Title 1.pdf", "000003 [short] - Title 3.xml", "002500 - Title 2.pdf", "index.csv"]
+    assert not (out / "000001-001000").exists() and (out / "002001-003000" / "keep.txt").exists()
+    assert dict(con.execute("SELECT doi, filename FROM papers")) == {
+        "10.9999/good-1": "000001 - Title 1", "10.9999/good-2": "002500 - Title 2", "10.1016/f-3": "000003 - Title 3"}
+    assert F.folder_size(con) == 0
+    index = (out / "index.csv").read_text(encoding="utf-8-sig")
+    assert ",000001 - Title 1.pdf," in index and "000003 [short] - Title 3.xml" in index
+    args.folder_size = None                                                     # a later rename keeps one folder
+    F.cmd_rename(args)
+    assert (out / "000001 - Title 1.pdf").exists() and F.folder_size(con) == 0
+    csv_path = TMP / "flat_more.csv"                                            # so does a later import
+    csv_path.write_text("id,doi,title\n7,10.9999/good-7,Title 7\n", encoding="utf-8")
+    F.cmd_import(types.SimpleNamespace(db=str(TMP / "flat.sqlite"), csv=str(csv_path), doi_col=None, title_col=None,
+                                       id_col=None, folder_size=None))
+    assert con.execute("SELECT filename FROM papers WHERE doi='10.9999/good-7'").fetchone()[0] == "000007 - Title 7"
+    fetcher, _ = run_fetcher(con, "flat")                                       # and a download goes into the folder
+    assert (out / "000007 - Title 7.pdf").exists()
+    try:
+        F.folder_size(con, -1)
+        raise AssertionError("negative size accepted")
+    except SystemExit:
+        pass
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
