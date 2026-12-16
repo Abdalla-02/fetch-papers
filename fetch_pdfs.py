@@ -125,6 +125,7 @@ TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_TITLE_CHARS = 150     # title part of a file name; keeps full Windows paths under 260 characters
 MAX_FILENAME_BYTES = 200  # extra cap for non-Latin titles (ext4 allows 255 bytes per name)
 FOLDER_SIZE = 1000        # PDFs are grouped in subfolders of 1,000 Retraction Watch IDs each
+                          # (default; a database can store another size, 0 = one folder: see folder_size)
 
 # ----------------------------------------------------------------------------- helpers
 DOI_RE = re.compile(r"10\.\d{4,9}/\S+", re.I)
@@ -166,19 +167,23 @@ def first_id(record_ids: str) -> str:
     return f"{nums[0]:06d}" if nums else (ids[0] if ids else "000000")
 
 
-def subfolder(rw_id: str) -> str:
-    """Folder for a paper: blocks of FOLDER_SIZE IDs, e.g. ID 001454 -> '001001-002000'."""
+def subfolder(rw_id: str, size: int = FOLDER_SIZE) -> str:
+    """Folder for a paper: blocks of `size` IDs, e.g. ID 001454 -> '001001-002000'; '' if size is 0 (one folder)."""
+    if not size:
+        return ""
     if not rw_id.isdigit():
         return "other"
-    lo = (int(rw_id) - 1) // FOLDER_SIZE * FOLDER_SIZE + 1
-    return f"{lo:06d}-{lo + FOLDER_SIZE - 1:06d}"
+    lo = (int(rw_id) - 1) // size * size + 1
+    return f"{lo:06d}-{lo + size - 1:06d}"
 
 
-def make_filename(record_ids: str, title: str) -> str:
+def make_filename(record_ids: str, title: str, size: int = FOLDER_SIZE) -> str:
     """Path of the PDF relative to the output folder, without extension:
-    '<ID block>/<RW ID> - <title>', e.g. '001001-002000/001454 - Circulatory Responses ...'."""
+    '<ID block>/<RW ID> - <title>', e.g. '001001-002000/001454 - Circulatory Responses ...';
+    with size 0 just '<RW ID> - <title>' (all files in one folder)."""
     rid = first_id(record_ids)
-    return f"{subfolder(rid)}/{rid} - {safe_filename(title)}"
+    folder = subfolder(rid, size)
+    return f"{folder}/{rid} - {safe_filename(title)}" if folder else f"{rid} - {safe_filename(title)}"
 
 
 def looks_like_pdf(first_bytes: bytes) -> bool:
@@ -265,6 +270,8 @@ CREATE INDEX IF NOT EXISTS idx_status ON papers(status);
 CREATE TABLE IF NOT EXISTS no_doi (record_id TEXT PRIMARY KEY, title TEXT, raw_doi TEXT);
 -- result of 'verify' for each downloaded PDF (cleared when the PDF is downloaded again)
 CREATE TABLE IF NOT EXISTS checks (doi TEXT PRIMARY KEY, verdict TEXT, note TEXT, pages INTEGER, checked REAL);
+-- settings of this collection, e.g. folder_size (see folder_size())
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -281,8 +288,24 @@ def open_db(path: str) -> sqlite3.Connection:
     return con
 
 
+def folder_size(con, wanted: int | None = None) -> int:
+    """Subfolder size of this collection: `wanted` if given (from --folder-size), else the size stored in the
+    database, else FOLDER_SIZE. 0 = all files in one folder (e.g. the 4,236 control papers)."""
+    if wanted is not None:
+        if wanted < 0:
+            sys.exit("--folder-size must be 0 (one folder) or a positive number")
+        return wanted
+    row = con.execute("SELECT value FROM settings WHERE key='folder_size'").fetchone()
+    return int(row[0]) if row else FOLDER_SIZE
+
+
+def store_folder_size(con, size: int):
+    con.execute("INSERT OR REPLACE INTO settings VALUES ('folder_size', ?)", (str(size),))
+
+
 def cmd_import(args):
     con = open_db(args.db)
+    size = folder_size(con, getattr(args, "folder_size", None))
     with open(args.csv, newline="", encoding="utf-8-sig", errors="replace") as f:
         rows = list(csv.DictReader(f))
     cols = rows[0].keys() if rows else []
@@ -308,7 +331,7 @@ def cmd_import(args):
     for doi, e in by_doi.items():
         if doi in known:
             continue
-        base = make_filename(";".join(e["ids"]), e["title"])
+        base = make_filename(";".join(e["ids"]), e["title"], size)
         fn, n = base, 2
         while fn.lower() in used:  # only possible with a malformed ID column
             fn, n = f"{base} ({n})", n + 1
@@ -319,6 +342,8 @@ def cmd_import(args):
         )
         new += 1
     con.executemany("INSERT OR IGNORE INTO no_doi VALUES (?,?,?)", no_doi)
+    if getattr(args, "folder_size", None) is not None:
+        store_folder_size(con, size)
     con.commit()
     print(f"rows in CSV:        {len(rows)}")
     print(f"unique DOIs:        {len(by_doi)}  (new in DB: {new})")
@@ -1532,11 +1557,16 @@ def load_env(path: str | None) -> list[str]:
 
 def cmd_rename(args):
     """Switch every paper to the current naming scheme ('<ID block>/<RW ID> - <title>') and
-    rename/move PDFs already downloaded. Never deletes anything; --dry-run only prints the plan."""
+    rename/move PDFs already downloaded. Never deletes anything; --dry-run only prints the plan.
+    --folder-size changes the subfolders (0 = one folder) and is stored in the database, so later
+    commands keep that layout."""
     con = open_db(args.db)
     out = Path(args.out)
     check_pdf_folder(con, out, args)
-    plan = [(doi, old, make_filename(ids, title), status)
+    wanted = getattr(args, "folder_size", None)
+    size = folder_size(con, wanted)
+    print(f"layout: {'all files in one folder' if not size else f'subfolders of {size:,} IDs'}")
+    plan = [(doi, old, make_filename(ids, title, size), status)
             for doi, ids, title, old, status in
             con.execute("SELECT doi, record_ids, title, filename, status FROM papers")]
     changes = [p for p in plan if p[1] != p[2]]
@@ -1573,6 +1603,8 @@ def cmd_rename(args):
     with con:  # one transaction; temporary names avoid UNIQUE clashes while swapping
         con.executemany("UPDATE papers SET filename='~tmp~'||doi WHERE doi=?", [(d,) for d, *_ in changes])
         con.executemany("UPDATE papers SET filename=? WHERE doi=?", [(new, d) for d, _, new, _ in changes])
+        if wanted is not None:
+            store_folder_size(con, size)
     print(f"updated {len(changes)} names in the database, renamed {len(done)} files")
     write_index(con, out)
 
@@ -1611,6 +1643,8 @@ def make_parser() -> argparse.ArgumentParser:
     i = sub.add_parser("import", help="load the Retraction Watch CSV into the state DB")
     i.add_argument("csv")
     i.add_argument("--doi-col"); i.add_argument("--title-col"); i.add_argument("--id-col")
+    i.add_argument("--folder-size", type=int, help=f"IDs per subfolder (default {FOLDER_SIZE:,}; 0 = all files in "
+                   "one folder); stored in the database")
     i.set_defaults(func=cmd_import)
 
     r = sub.add_parser("run", help="download PDFs (resumable)")
@@ -1684,6 +1718,8 @@ def make_parser() -> argparse.ArgumentParser:
     n = sub.add_parser("rename", help="rename/move existing PDFs to the current naming scheme (never deletes)")
     n.add_argument("--out", required=True, help="the PDF folder")
     n.add_argument("--dry-run", action="store_true", help="only show what would change")
+    n.add_argument("--folder-size", type=int, help=f"IDs per subfolder (default: the size stored in the database, "
+                   f"else {FOLDER_SIZE:,}; 0 = all files in one folder); stored in the database")
     n.set_defaults(func=cmd_rename)
 
     return p
