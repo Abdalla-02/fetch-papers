@@ -1387,6 +1387,9 @@ def cmd_mark_removed(args):
 MANUAL_SOURCE = "manual"
 # papers a manually downloaded PDF can belong to: everything without a full text, incl. the ones with only a notice
 MANUAL_CANDIDATES = ("failed", "no_access", "incomplete", "pending")
+# ... and the papers whose full text is only an XML (Elsevier): the supervisor needs PDFs (16 Dec 2026). When their
+# PDF is imported, the XML is moved, never deleted, to <out>/_xml/<same name>.xml.
+XML_KEPT_DIR = "_xml"
 TITLE_MATCH_MIN = 0.8      # share of the title's words that must be on the first pages
 TITLE_MATCH_GAP = 0.15     # ... and this much more than for the second-best paper, else it is unclear
 TITLE_MIN_WORDS = 4        # a title with fewer distinctive words is too generic to match a PDF without its DOI
@@ -1430,8 +1433,9 @@ def match_manual_pdf(raw: str, candidates: dict, words: dict) -> tuple[str | Non
 def cmd_import_manual(args):
     """File PDFs downloaded by hand (into one inbox folder, any file name) into the collection: find each PDF's
     paper by DOI or title, check it like 'verify', move a full text to '<ID block>/<RW ID> - <title>.pdf' and set the
-    paper to 'done' (source 'manual'). Notices, unclear files and duplicates go to <inbox>/_check; every file is
-    listed in <inbox>/import_log.csv. Never deletes anything; --dry-run only prints the plan."""
+    paper to 'done' (source 'manual'). Papers with only an XML full text take a PDF too; their XML is moved to
+    '_xml/'. Notices, unclear files and duplicates go to <inbox>/_check; every file is listed in
+    <inbox>/import_log.csv. Never deletes anything; --dry-run only prints the plan."""
     import importlib.util
     import logging
     import shutil
@@ -1445,13 +1449,17 @@ def cmd_import_manual(args):
         sys.exit(f"inbox folder not found: {inbox}")
     check_pdf_folder(con, out, args)
     rows = con.execute(f"SELECT doi, record_ids, title, filename, status FROM papers "
-                       f"WHERE status IN ({','.join('?' * len(MANUAL_CANDIDATES))})", MANUAL_CANDIDATES).fetchall()
+                       f"WHERE status IN ({','.join('?' * len(MANUAL_CANDIDATES))}) "
+                       f"OR (status='done' AND source IN ({','.join('?' * len(XML_SOURCES))}))",
+                       MANUAL_CANDIDATES + XML_SOURCES).fetchall()
     info = {doi: (ids, title or "", fn, st) for doi, ids, title, fn, st in rows}
     candidates = {doi: v[1] for doi, v in info.items()}
     words = {doi: _title_words(t) for doi, t in candidates.items()}
     files = sorted(p for p in inbox.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
     others = [p.name for p in inbox.iterdir() if p.is_file() and p.suffix.lower() != ".pdf" and p.name != IMPORT_LOG]
-    print(f"{len(files)} PDFs in {inbox}; {len(candidates)} papers without a full text to match against")
+    n_xml = sum(1 for v in info.values() if v[3] == "done")
+    print(f"{len(files)} PDFs in {inbox}; {len(candidates)} papers without a PDF to match against "
+          f"({n_xml} of them have only an XML)")
     plan, taken = [], {}
     for p in files:
         try:
@@ -1501,6 +1509,16 @@ def cmd_import_manual(args):
                 dst, r = target
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dst))
+                xml = out / f"{info[doi][2]}.xml"
+                if info[doi][3] == "done" and xml.exists():   # the PDF replaces the XML full text; the XML is kept
+                    kept = out / XML_KEPT_DIR / f"{info[doi][2]}.xml"
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.replace(xml, kept)
+                    except OSError:
+                        shutil.move(str(dst), str(p))   # put the PDF back: file and database stay consistent
+                        raise
+                    note += f"; XML moved to {kept.relative_to(out)}"
                 with con:   # one paper at a time: file and database stay consistent even if a later move fails
                     con.execute("UPDATE papers SET status='done', source=?, pdf_url=NULL, error=NULL, "
                                 "attempts=attempts+1, updated=? WHERE doi=?", (MANUAL_SOURCE, now, doi))
