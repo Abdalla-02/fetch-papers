@@ -34,6 +34,7 @@ ELS_FULL_TEXT = _ELS % (b"<originalText><ce:sections><ce:para>Body " + b"word " 
 ELS_PAGES = ELS_FULL_TEXT.replace(b"<coredata>", b"<coredata><prism:startingPage>10</prism:startingPage>"
                                                   b"<prism:endingPage>12</prism:endingPage>")
 ELS_PDF_REQUESTS = []                 # paths the fake Elsevier was asked for as a PDF
+TANDF_HITS = Counter()                # DOI -> how often the fake T&F site was asked for it
 ELS_ABSTRACT_ONLY = _ELS % b"</full-text-retrieval-response>"
 ELS_NOTICE = _ELS % (b"<originalText><ce:sections><ce:para>This article has been retracted: please see Elsevier Policy "
                      b"on Article Withdrawal. The editor no longer has confidence in the data.</ce:para></ce:sections>"
@@ -101,6 +102,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if key == "quota":
                 return self.send(429, b"quota exceeded")
             return self.send(401, b"invalid api key")
+        if kind == "tandf":                     # fake tandfonline.com: /tandf/doi/pdf/<DOI>?download=true
+            doi = unquote(path[len("/tandf/doi/pdf/"):])
+            TANDF_HITS[doi] += 1
+            if "nosub" in doi:                  # not subscribed: a web page with the access options
+                return self.send(200, b"<html><body>Access options ...</body></html>", [("Content-Type", "text/html")])
+            if "forb" in doi:
+                return self.send(403, b"forbidden")
+            if "busy" in doi:
+                return self.send(503, b"busy", [("Retry-After", "1")])
+            if "cf" in doi:
+                return self.send(403, b"<html>Just a moment...</html>", [("cf-mitigated", "challenge")])
+            return self.send(200, PDF_BYTES, [("Content-Type", "application/pdf")])
         if kind == "wiley":                     # fake Wiley TDM API
             if "%25" in self.path:              # a '%' escaped twice: no such article
                 return self.send(404)
@@ -854,6 +867,46 @@ def test_one_folder_layout():
         raise AssertionError("negative size accepted")
     except SystemExit:
         pass
+
+
+def test_tandf_source():
+    """Taylor & Francis: PDFs only for the T&F prefixes, only from the TDM address, one request per article
+    (no retry after 503, never asked again in a later run), a bot check stops T&F for the run."""
+    old = (F.TANDF, set(F.ONE_TRY_HOSTS))
+    F.TANDF = f"http://localhost:{PORT}/tandf"
+    F.ONE_TRY_HOSTS.clear()
+    F.ONE_TRY_HOSTS.add("localhost")
+    try:
+        dois = ["10.1080/ok-1", "10.2147/ok-2", "10.3109/nosub-3", "10.1080/forb-4", "10.1080/busy-5", "10.1016/x-6"]
+        con = make_db("tandf", dois)
+        TANDF_HITS.clear()
+        fetcher, _ = run_fetcher(con, "tandf", sources="tandf")            # not on the VM: T&F is not asked
+        assert not fetcher.tandf and not TANDF_HITS
+        assert Counter(s for (s,) in con.execute("SELECT status FROM papers")) == {"pending": 6}
+        fetcher, _ = run_fetcher(con, "tandf", sources="tandf", tandf_ip_check=False)
+        st = dict(con.execute("SELECT doi, status || '/' || COALESCE(source, '') FROM papers"))
+        assert st == {"10.1080/ok-1": "done/tandf", "10.2147/ok-2": "done/tandf", "10.3109/nosub-3": "failed/",
+                      "10.1080/forb-4": "failed/", "10.1080/busy-5": "failed/", "10.1016/x-6": "pending/"}, st
+        assert TANDF_HITS == {d: 1 for d in dois[:5]}, TANDF_HITS            # each article once, no retry
+        assert (TMP / "tandf" / f"{F.make_filename('1', 'Title 1')}.pdf").exists()
+        assert fetcher.stats["tandf_no_pdf"] == 1 and not fetcher.limiter.blocked
+        fetcher, _ = run_fetcher(con, "tandf", sources="tandf", tandf_ip_check=False, retry_failed=True)
+        assert TANDF_HITS == {d: 1 for d in dois[:5]}, TANDF_HITS            # never asked again
+        assert fetcher.tandf_tried == {"10.1080/ok-1", "10.2147/ok-2", "10.3109/nosub-3", "10.1080/forb-4",
+                                       "10.1080/busy-5"}
+        # a bot check: T&F is not asked again in this run; the skipped papers count as not asked
+        con = make_db("tandf_cf", ["10.1080/a-ok", "10.1080/b-ok", "10.1080/c-cf"])
+        TANDF_HITS.clear()
+        fetcher, _ = run_fetcher(con, "tandf_cf", sources="tandf", tandf_ip_check=False, concurrency=1)
+        assert TANDF_HITS == {"10.1080/c-cf": 1}, TANDF_HITS
+        assert "localhost" in fetcher.limiter.blocked
+        errs = dict(con.execute("SELECT doi, error FROM papers"))
+        assert "Cloudflare" in errs["10.1080/c-cf"] and "skipped" in errs["10.1080/a-ok"], errs
+        assert F.Fetcher.tandf_was_asked(con, "10.1080/c-cf") and not F.Fetcher.tandf_was_asked(con, "10.1080/a-ok")
+    finally:
+        F.TANDF = old[0]
+        F.ONE_TRY_HOSTS.clear()
+        F.ONE_TRY_HOSTS.update(old[1])
 
 
 if __name__ == "__main__":
