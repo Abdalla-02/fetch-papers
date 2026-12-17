@@ -43,6 +43,7 @@ import importlib.util
 import os
 import random
 import re
+import socket
 import sqlite3
 import sys
 import time
@@ -60,8 +61,15 @@ OPENALEX = os.environ.get("OPENALEX_BASE", "https://api.openalex.org")
 ELSEVIER = os.environ.get("ELSEVIER_BASE", "https://api.elsevier.com")
 WILEY = os.environ.get("WILEY_BASE", "https://api.wiley.com")
 CROSSREF = os.environ.get("CROSSREF_BASE", "https://api.crossref.org")
+TANDF = os.environ.get("TANDF_BASE", "https://www.tandfonline.com")
 
-ALL_SOURCES = ["unpaywall", "openalex", "elsevier", "wiley", "crossref"]
+ALL_SOURCES = ["unpaywall", "openalex", "elsevier", "wiley", "crossref", "tandf"]
+# Taylor & Francis text and data mining (agreed with T&F Customer Services, Dec 2026): PDFs from tandfonline.com,
+# only from the dedicated IP address they enabled (10 Dec 2026 - 21 Jan 2027), only content the university
+# subscribes to or that is open access (T&F decides that), at most one request every 2 s, each article only once.
+# The T&F group: Taylor & Francis 10.1080, Dove Medical Press 10.2147, Informa Healthcare 10.3109.
+TANDF_PREFIXES = ("10.1080/", "10.2147/", "10.3109/")
+TANDF_IP = "141.44.31.35"   # projektdke.cs.uni-magdeburg.de, the VM; the source refuses to run from anywhere else
 WILEY_PREFIXES = "10.1002,10.1111,10.1155"   # default DOI prefixes for the Wiley TDM API (--wiley-prefixes)
 # never sent to the Wiley TDM API: Cochrane Library reviews are licensed separately and refused (403);
 # a run of them in a row would otherwise get the whole API skipped (BLOCK_AFTER)
@@ -97,7 +105,11 @@ HOST_RPS = {
     "api.crossref.org": 3,    # polite pool: 10 req/s but max 3 concurrent requests
     "api.elsevier.com": 2,    # Article Retrieval: 10 req/s, 50,000/week
     "api.wiley.com": 0.1,     # Wiley TDM: max 3/s AND max 60 per 10 min -> 1 every 10 s
+    urlparse(TANDF).hostname: 0.5,   # T&F TDM: at most one request every 2 s (promised in our letter)
 }
+# Hosts where every article is requested only once (T&F TDM terms): no repeat after a timeout, 429 or 5xx,
+# and an article tried before is never asked again (see Fetcher.tandf_tried).
+ONE_TRY_HOSTS = {urlparse(TANDF).hostname}
 DEFAULT_RPS = 0.5  # = one request every 2 s per publisher/repository host
 
 # A host that refuses this many downloads in a row (403/429, bot-challenge or HTML
@@ -429,6 +441,11 @@ class Fetcher:
         self.els_key = os.environ.get("ELSEVIER_API_KEY")
         self.els_inst = os.environ.get("ELSEVIER_INSTTOKEN")
         self.wiley_tok = os.environ.get("WILEY_TDM_TOKEN")
+        # T&F: only from the IP address T&F enabled (TANDF_IP); papers T&F was asked for before are not asked again
+        self.tandf = "tandf" in self.sources and self.tandf_ip_ok(getattr(args, "tandf_ip_check", True))
+        self.tandf_tried = {d for (d,) in con.execute(
+            "SELECT doi FROM papers WHERE source='tandf' OR error LIKE '%tandf: %'")
+            if self.tandf_was_asked(con, d)} if self.tandf else set()
         # Elsevier: also ask for the PDF and keep it instead of the XML if it is complete (ELSEVIER_PDF_SOURCE)
         self.elsevier_pdf = getattr(args, "elsevier_as", "xml") == "pdf"
         if self.elsevier_pdf and importlib.util.find_spec("pypdf") is None:
@@ -468,6 +485,8 @@ class Fetcher:
         raise httpx.TooManyRedirects(f"more than {max_hops} redirects", request=resp.request)
 
     async def request(self, client, url, *, headers=None, stream=False, tries=3):
+        if urlparse(url).hostname in ONE_TRY_HOSTS:
+            tries = 1   # each article only once (T&F terms)
         for attempt in range(tries):
             try:
                 resp = await self.send(client, url, headers, stream)
@@ -554,6 +573,8 @@ class Fetcher:
                     yield "elsevier", f"{ELSEVIER}/content/article/doi/{doi}?view=FULL", self.tdm_headers(src)
                 elif src == "wiley" and self.wiley_handles(doi):
                     yield "wiley", f"{WILEY}/onlinelibrary/tdm/v1/articles/{q}", self.tdm_headers(src)
+                elif src == "tandf" and self.tandf_handles(doi):
+                    yield "tandf", f"{TANDF}/doi/pdf/{quote(unquote(doi), safe='/')}?download=true", None
                 elif src == "crossref":
                     j = await self.get_json(client, f"{CROSSREF}/works/{q}?mailto={quote(self.a.email)}")
                     for link in ((j or {}).get("message", {}).get("link") or []):
@@ -587,7 +608,15 @@ class Fetcher:
                     err = f"HTTP {r.status_code} (Cloudflare bot challenge)"
                 else:
                     err = f"HTTP {r.status_code}"
-                if r.status_code in (401, 403, 429):
+                tandf_host = (urlparse(final).hostname or "") in ONE_TRY_HOSTS
+                if tandf_host and r.headers.get("cf-mitigated") == "challenge":
+                    # T&F's bot check: the TDM IP is not recognised (not on the VM, or the TDM period is over).
+                    # Never try to get past it: stop asking T&F in this run.
+                    self.limiter.block(final, "Cloudflare bot challenge - is this the VM with the T&F TDM "
+                                              f"address {TANDF_IP}, and is the TDM period still running?")
+                elif tandf_host and r.status_code in (401, 403):
+                    pass   # this article is not in the university's subscription: no reason to stop
+                elif r.status_code in (401, 403, 429):
                     host = urlparse(final).hostname or ""
                     if (r.status_code == 403 and self.limiter.refusals[host] + 1 >= BLOCK_AFTER
                             and await self.access_still_works(client, host)):
@@ -605,7 +634,10 @@ class Fetcher:
                             self.limiter.refused(final, "HTML page instead of XML")
                             return "not XML (got HTML/login page?)" + via
                         if not xml and not looks_like_pdf(first):
-                            self.limiter.refused(final, "HTML page instead of PDF")
+                            if (urlparse(final).hostname or "") not in ONE_TRY_HOSTS:
+                                self.limiter.refused(final, "HTML page instead of PDF")
+                            else:   # T&F answers an article outside the subscription with a web page
+                                self.stats["tandf_no_pdf"] += 1
                             return "not a PDF (got HTML/login page?)" + via
                     size += len(chunk)
                     if size > MAX_PDF_BYTES:
@@ -789,6 +821,35 @@ class Fetcher:
                 return True
             if src == "wiley" and self.wiley_handles(doi):
                 return True
+            if src == "tandf" and self.tandf_handles(doi):
+                return True
+        return False
+
+    def tandf_handles(self, doi: str) -> bool:
+        return self.tandf and doi.startswith(TANDF_PREFIXES) and doi not in self.tandf_tried
+
+    @staticmethod
+    def tandf_was_asked(con, doi) -> bool:
+        """Was T&F really asked for this paper before (not just skipped because the host was blocked)?"""
+        src, err = con.execute("SELECT source, error FROM papers WHERE doi=?", (doi,)).fetchone()
+        return src == "tandf" or bool(re.search(r"tandf: (?!skipped)", err or ""))
+
+    @staticmethod
+    def tandf_ip_ok(check: bool) -> bool:
+        """T&F enabled text and data mining only for TANDF_IP. Find this computer's own address towards
+        tandfonline.com (a UDP 'connect' sends nothing) and refuse the source anywhere else."""
+        if not check:
+            return True
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((urlparse(TANDF).hostname, 443))
+                mine = s.getsockname()[0]
+        except OSError as e:
+            mine = f"unknown ({e})"
+        if mine == TANDF_IP:
+            return True
+        print(f"  ! source 'tandf' is skipped: this computer's address is {mine}; T&F allows text and data "
+              f"mining only from {TANDF_IP} (the VM projektdke.cs.uni-magdeburg.de)")
         return False
 
     def wiley_handles(self, doi: str) -> bool:
@@ -817,8 +878,10 @@ class Fetcher:
             rows = [r for r in rows if not notice_from_this_api(r)]
         todo = [(doi, fn, status) for doi, fn, status, *_ in rows if self.can_handle(doi)]
         if len(todo) < len(rows):
+            asked = sum(1 for r in rows if r[0] in self.tandf_tried)
             print(f"{len(rows) - len(todo)} paper(s) left untouched: none of the sources "
-                  f"({', '.join(self.sources)}) can handle them with the keys that are set")
+                  f"({', '.join(self.sources)}) can handle them with the keys that are set"
+                  + (f" ({asked} of them: T&F was asked before, each article only once)" if asked else ""))
         if self.a.limit:
             random.seed(0)
             random.shuffle(todo)
@@ -846,6 +909,10 @@ class Fetcher:
             if src == "elsevier" and self.els_key:
                 print("  Elsevier: " + ("complete PDF if the API sends it, else the full-text XML"
                                         if self.elsevier_pdf else "full-text XML only"))
+            if src == "tandf" and self.tandf:
+                print(f"  Taylor & Francis: PDFs for {', '.join(p.rstrip('/') for p in TANDF_PREFIXES)}, one request "
+                      f"every {1 / HOST_RPS[urlparse(TANDF).hostname]:.0f} s, each article once"
+                      + (f"; {len(self.tandf_tried)} asked before, not asked again" if self.tandf_tried else ""))
         done = 0
 
         limits = httpx.Limits(max_connections=self.a.concurrency * 2, max_keepalive_connections=self.a.concurrency)
@@ -1685,6 +1752,8 @@ def make_parser() -> argparse.ArgumentParser:
     r.add_argument("--wiley-prefixes", default=WILEY_PREFIXES,
                    help=f"DOI prefixes sent to the Wiley TDM API (default: {WILEY_PREFIXES}; "
                         f"never: {', '.join(WILEY_SKIP)} Cochrane)")
+    r.add_argument("--no-tandf-ip-check", dest="tandf_ip_check", action="store_false",
+                   help=f"don't check that this computer has the T&F TDM address {TANDF_IP} (only for tests)")
     r.add_argument("--elsevier-as", choices=["pdf", "xml"], default="pdf",
                    help="pdf (default): keep the complete PDF if the Elsevier API sends it, else the full-text XML; "
                         "xml: full-text XML only (one request per paper instead of two)")
